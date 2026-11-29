@@ -12,9 +12,11 @@ The current 0.1.1 PowerShell implementation is described below. The repository a
 - Previous, play/pause, next, shuffle, and repeat controls
 - Live volume slider when the active player supports volume control
 - Automatic switching to an available queue that starts playing
+- Spotify Connect now-playing details and controls advertised by the active Music Assistant player or group
 - Optional preferred fallback queue when nothing is actively playing
 - Compact artwork/title/artist view after 15 seconds away from the pointer
 - Full controls restored on hover
+- Narrow resize layout that keeps artwork, title, artist, window buttons, previous/play/next, and volume visible
 - Always-on-top, minimize, resize, and remembered window position
 - System-tray restore and exit controls
 - Branded multi-resolution tray and full-size taskbar icon

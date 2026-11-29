@@ -79,7 +79,7 @@ if (-not $createdNew) { exit 0 }
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="MA Floater" Width="390" Height="150"
-        MinWidth="330" MinHeight="136" WindowStyle="None"
+        MinWidth="240" MinHeight="136" WindowStyle="None"
         AllowsTransparency="True" Background="Transparent"
         ResizeMode="CanResizeWithGrip" ShowInTaskbar="True" Topmost="True"
         UseLayoutRounding="True" SnapsToDevicePixels="True">
@@ -295,25 +295,72 @@ $script:preferredQueue = $null
 $script:username = $null
 $script:currentQueueId = $null
 $script:currentPlayerId = $null
+$script:currentSpotifyPlayer = $null
 $script:mediaKey = ''
 $script:refreshing = $false
 $script:shuffleEnabled = $false
 $script:repeatMode = 'off'
 $script:isCompact = $false
+$script:isNarrow = $false
+$script:expandedMinWidth = $window.MinWidth
 $script:expandedWidth = 390.0
 $script:expandedHeight = 150.0
 $script:updatingVolume = $false
 $script:volumeInteracting = $false
+$script:volumeDragTarget = $null
+
+function Update-ExpandedLayout {
+    param([double]$Width, [switch]$Force)
+    if ($script:isCompact) { return }
+    # The full layout needs 26 for the border and padding, 92 for artwork, and 245 for buttons.
+    $narrow = $Width -lt 363
+    if (-not $Force -and $narrow -eq $script:isNarrow) { return }
+    $script:isNarrow = $narrow
+    $extraVisibility = if ($narrow) { [Windows.Visibility]::Collapsed } else { [Windows.Visibility]::Visible }
+    $source.Visibility = $extraVisibility
+    $shuffleButton.Visibility = $extraVisibility
+    $repeatButton.Visibility = $extraVisibility
+    $artworkSize = if ($narrow) { 64 } else { 78 }
+    $artworkColumn = if ($narrow) { 74 } else { 92 }
+    $artworkFrame.Width = $artworkSize
+    $artworkFrame.Height = $artworkSize
+    $layoutGrid.ColumnDefinitions[0].Width = [Windows.GridLength]::new($artworkColumn)
+
+    if ($narrow) {
+        $infoPanel.Margin = [Windows.Thickness]::new(2, 22, 2, 0)
+        $trackTitle.FontSize = 13
+        $artist.FontSize = 11
+        $artist.Margin = [Windows.Thickness]::new(0)
+        foreach ($button in @($previousButton, $playPauseButton, $nextButton)) {
+            $button.Width = 40
+            $button.Margin = [Windows.Thickness]::new(0, 0, 5, 0)
+        }
+        $volumePanel.Margin = [Windows.Thickness]::new(1, 0, 5, 0)
+    }
+    else {
+        $infoPanel.Margin = [Windows.Thickness]::new(2, 7, 66, 0)
+        $trackTitle.FontSize = 15
+        $artist.FontSize = 12
+        $artist.Margin = [Windows.Thickness]::new(0, 4, 0, 0)
+        foreach ($button in @($previousButton, $playPauseButton, $nextButton)) {
+            $button.ClearValue([Windows.FrameworkElement]::WidthProperty)
+            $button.ClearValue([Windows.FrameworkElement]::MarginProperty)
+        }
+        $volumePanel.Margin = [Windows.Thickness]::new(1, 0, 18, 0)
+    }
+}
 
 function Set-CompactMode {
     param([bool]$Compact)
     if ($Compact -eq $script:isCompact) { return }
+    if ($Compact -and $script:isNarrow) { return }
 
     $right = $window.Left + $window.ActualWidth
     $bottom = $window.Top + $window.ActualHeight
     if ($Compact) {
-        $script:expandedWidth = [Math]::Max(330, $window.ActualWidth)
+        $script:expandedWidth = [Math]::Max($script:expandedMinWidth, $window.ActualWidth)
         $script:expandedHeight = [Math]::Max(136, $window.ActualHeight)
+        $script:isCompact = $true
         $source.Visibility = [Windows.Visibility]::Collapsed
         $chromePanel.Visibility = [Windows.Visibility]::Collapsed
         $transportPanel.Visibility = [Windows.Visibility]::Collapsed
@@ -334,7 +381,6 @@ function Set-CompactMode {
         $window.Height = 74
         $window.Left = $right - $window.Width
         $window.Top = $bottom - $window.Height
-        $script:isCompact = $true
     }
     else {
         $source.Visibility = [Windows.Visibility]::Visible
@@ -350,7 +396,7 @@ function Set-CompactMode {
         $infoPanel.Margin = [Windows.Thickness]::new(2, 7, 66, 0)
         $trackTitle.FontSize = 15
         $artist.FontSize = 12
-        $window.MinWidth = 330
+        $window.MinWidth = $script:expandedMinWidth
         $window.MinHeight = 136
         $window.Width = $script:expandedWidth
         $window.Height = $script:expandedHeight
@@ -358,6 +404,7 @@ function Set-CompactMode {
         $window.Left = $right - $window.Width
         $window.Top = $bottom - $window.Height
         $script:isCompact = $false
+        Update-ExpandedLayout $script:expandedWidth -Force
     }
     Clamp-ToVisibleDesktop
 }
@@ -373,27 +420,25 @@ function Set-ControlState {
 }
 
 function Update-PlayerVolume {
-    param($Queue)
+    param($Player, [bool]$Spotify)
     try {
-        $players = @(Invoke-MusicAssistantCommand 'players/all')
-        $player = $players |
-            Where-Object { $_.player_id -eq $Queue.queue_id } |
-            Select-Object -First 1
-        $supportsVolume = $null -ne $player -and
-            $player.available -and
-            @($player.supported_features) -contains 'volume_set' -and
-            $null -ne $player.volume_level
+        $volume = if ($Spotify -and $Player.type -eq 'group') { $Player.group_volume } else { $Player.volume_level }
+        $supportsVolume = $null -ne $Player -and
+            $Player.available -and
+            @($Player.supported_features) -contains 'volume_set' -and
+            $null -ne $volume
+        $script:currentPlayerId = $null
         $volumeSlider.IsEnabled = $supportsVolume
         $volumePanel.Opacity = if ($supportsVolume) { 1.0 } else { 0.45 }
         if (-not $supportsVolume) {
             $volumeText.Text = '--%'
             return
         }
-        $script:currentPlayerId = [string]$player.player_id
+        $script:currentPlayerId = [string]$Player.player_id
         if (-not $script:volumeInteracting) {
             $script:updatingVolume = $true
             try {
-                $volumeSlider.Value = [Math]::Max(0, [Math]::Min(100, [double]$player.volume_level))
+                $volumeSlider.Value = [Math]::Max(0, [Math]::Min(100, [double]$volume))
                 $volumeText.Text = ([int][Math]::Round($volumeSlider.Value)).ToString() + '%'
             }
             finally { $script:updatingVolume = $false }
@@ -410,7 +455,13 @@ function Set-PlayerVolume {
     if ([string]::IsNullOrWhiteSpace($script:currentPlayerId) -or -not $volumeSlider.IsEnabled) { return }
     $level = [int][Math]::Round($volumeSlider.Value)
     try {
-        [void](Invoke-MusicAssistantCommand 'players/cmd/volume_set' @{
+        $apiCommand = 'players/cmd/volume_set'
+        if ($null -ne $script:currentSpotifyPlayer) {
+            $live = Get-LiveSpotifyPlayer $script:currentSpotifyPlayer
+            if ($null -eq $live -or @($live.supported_features) -notcontains 'volume_set') { return }
+            if ($live.type -eq 'group') { $apiCommand = 'players/cmd/group_volume' }
+        }
+        [void](Invoke-MusicAssistantCommand $apiCommand @{
             player_id = $script:currentPlayerId
             volume_level = $level
         })
@@ -443,6 +494,7 @@ function Show-Unavailable {
     $source.Text = 'Music Assistant'
     $script:currentQueueId = $null
     $script:currentPlayerId = $null
+    $script:currentSpotifyPlayer = $null
     $script:mediaKey = ''
     $script:shuffleEnabled = $false
     $script:repeatMode = 'off'
@@ -654,6 +706,49 @@ function Update-Artwork {
     catch { Set-FallbackArtwork }
 }
 
+function Get-SpotifySource {
+    param($Player)
+    if (-not $Player.available -or $Player.state -notin @('playing', 'paused') -or
+        $Player.active_source -notlike 'spotify_connect://*') { return }
+    $Player.source_list | Where-Object { $_.id -eq $Player.active_source } | Select-Object -First 1
+}
+
+function Get-LiveSpotifyPlayer {
+    param($Expected)
+    $live = Invoke-MusicAssistantCommand 'players/all' |
+        Where-Object { $_.player_id -eq $Expected.player_id -and $_.active_source -eq $Expected.active_source } |
+        Select-Object -First 1
+    if ($null -ne (Get-SpotifySource $live)) { return $live }
+}
+
+function Get-PlaybackChoices {
+    param([object[]]$Queues, [object[]]$Players)
+    $external = @($Players | Where-Object { $_.available -and $_.active_source -like 'spotify_connect://*' })
+    $externalIds = @($external | ForEach-Object { $_.player_id })
+    $Queues | Where-Object { $_.queue_id -notin $externalIds }
+    foreach ($player in $external) {
+        $spotifySource = Get-SpotifySource $player
+        if ($null -eq $spotifySource) { continue }
+        $media = $player.current_media
+        # Match the fields consumed by the existing title, artist, and artwork helpers.
+        [pscustomobject]@{
+            queue_id = $player.player_id
+            display_name = $player.display_name
+            available = $true
+            state = $player.state
+            current_item = [pscustomobject]@{
+                name = 'Spotify Connect'
+                queue_item_id = $media.uri
+                streamdetails = [pscustomobject]@{ stream_metadata = $media }
+            }
+            spotify_player = $player
+            spotify_source = $spotifySource
+            shuffle_enabled = $spotifySource.can_shuffle -and $spotifySource.shuffle_enabled
+            repeat_mode = if ($spotifySource.can_repeat) { $spotifySource.repeat_mode } else { 'off' }
+        }
+    }
+}
+
 function Select-CurrentQueue {
     param([object[]]$Queues)
     $withItems = @($Queues | Where-Object { $_.available -and $null -ne $_.current_item })
@@ -695,7 +790,8 @@ function Update-MusicAssistant {
     $script:refreshing = $true
     try {
         $queues = @(Invoke-MusicAssistantCommand 'player_queues/all')
-        $queue = Select-CurrentQueue $queues
+        $players = @(Invoke-MusicAssistantCommand 'players/all')
+        $queue = Select-CurrentQueue @(Get-PlaybackChoices $queues $players)
         if ($null -eq $queue) {
             Show-Unavailable 'Nothing queued' 'Start playback in Music Assistant'
             return
@@ -706,8 +802,11 @@ function Update-MusicAssistant {
         $trackTitle.Text = $currentTitle
         $artist.Text = $currentArtist
         $window.Title = 'MA Floater - ' + $currentTitle + ' - ' + $currentArtist
-        $source.Text = 'Music Assistant ' + [char]0x2022 + ' ' + $queue.display_name
+        $spotify = $null -ne $queue.spotify_player
+        $service = if ($spotify) { 'Spotify Connect' } else { 'Music Assistant' }
+        $source.Text = $service + ' ' + [char]0x2022 + ' ' + $queue.display_name
         $script:currentQueueId = $queue.queue_id
+        $script:currentSpotifyPlayer = $queue.spotify_player
         $script:shuffleEnabled = [bool]$queue.shuffle_enabled
         $script:repeatMode = if ([string]::IsNullOrWhiteSpace([string]$queue.repeat_mode)) {
             'off'
@@ -715,12 +814,22 @@ function Update-MusicAssistant {
         else { [string]$queue.repeat_mode }
         Update-QueueModeAppearance
         $playPauseButton.Content = if ($queue.state -eq 'playing') { [char]0xE769 } else { [char]0xE768 }
-        $previousButton.IsEnabled = $queue.items -gt 1
-        $nextButton.IsEnabled = $queue.items -gt 1
-        $playPauseButton.IsEnabled = $queue.available
-        $shuffleButton.IsEnabled = $queue.available
-        $repeatButton.IsEnabled = $queue.available
-        Update-PlayerVolume $queue
+        if ($spotify) {
+            $previousButton.IsEnabled = [bool]$queue.spotify_source.can_next_previous
+            $nextButton.IsEnabled = $previousButton.IsEnabled
+            $playPauseButton.IsEnabled = [bool]$queue.spotify_source.can_play_pause
+            $shuffleButton.IsEnabled = [bool]$queue.spotify_source.can_shuffle
+            $repeatButton.IsEnabled = [bool]$queue.spotify_source.can_repeat
+        }
+        else {
+            $previousButton.IsEnabled = $queue.items -gt 1
+            $nextButton.IsEnabled = $queue.items -gt 1
+            $playPauseButton.IsEnabled = $queue.available
+            $shuffleButton.IsEnabled = $queue.available
+            $repeatButton.IsEnabled = $queue.available
+        }
+        $player = $players | Where-Object { $_.player_id -eq $queue.queue_id } | Select-Object -First 1
+        Update-PlayerVolume $player $spotify
         $artworkUrl = Get-ArtworkUrl $item
         $newMediaKey = $queue.queue_id + "`n" + $item.queue_item_id + "`n" + $artworkUrl
         if ($newMediaKey -ne $script:mediaKey) {
@@ -758,6 +867,35 @@ function Invoke-Transport {
                     'off' { 'all' }
                     'all' { 'one' }
                     default { 'off' }
+                }
+            }
+        }
+        if ($null -ne $script:currentSpotifyPlayer) {
+            $live = Get-LiveSpotifyPlayer $script:currentSpotifyPlayer
+            $capabilities = Get-SpotifySource $live
+            if ($null -eq $capabilities) { return }
+            $arguments.Remove('queue_id')
+            $arguments.player_id = $live.player_id
+            switch ($Command) {
+                'Previous' { if (-not $capabilities.can_next_previous) { return }; $apiCommand = 'players/cmd/previous' }
+                'Next' { if (-not $capabilities.can_next_previous) { return }; $apiCommand = 'players/cmd/next' }
+                'Toggle' { if (-not $capabilities.can_play_pause) { return }; $apiCommand = 'players/cmd/play_pause' }
+                'Shuffle' {
+                    if (-not $capabilities.can_shuffle) { return }
+                    $apiCommand = 'players/cmd/shuffle'
+                    $arguments.source_id = $live.active_source
+                    $arguments.shuffle_enabled = -not $capabilities.shuffle_enabled
+                }
+                'Repeat' {
+                    if (-not $capabilities.can_repeat) { return }
+                    $apiCommand = 'players/cmd/repeat'
+                    $arguments.source_id = $live.active_source
+                    $arguments.repeat_mode = switch ($capabilities.repeat_mode) {
+                        'off' { 'all' }
+                        'all' { 'one' }
+                        'one' { 'off' }
+                        default { 'all' }
+                    }
                 }
             }
         }
@@ -835,6 +973,10 @@ $compactTimer.Add_Tick({
         Set-CompactMode $true
     }
 })
+$window.Add_SizeChanged({
+    param($sender, $eventArgs)
+    if ($eventArgs.WidthChanged) { Update-ExpandedLayout $eventArgs.NewSize.Width }
+})
 $previousButton.Add_Click({ Invoke-Transport 'Previous' })
 $playPauseButton.Add_Click({ Invoke-Transport 'Toggle' })
 $nextButton.Add_Click({ Invoke-Transport 'Next' })
@@ -845,11 +987,22 @@ $volumeSlider.Add_ValueChanged({
         $volumeText.Text = ([int][Math]::Round($volumeSlider.Value)).ToString() + '%'
     }
 })
-$volumeSlider.Add_PreviewMouseLeftButtonDown({ $script:volumeInteracting = $true })
+$volumeSlider.Add_PreviewMouseLeftButtonDown({
+    $script:volumeInteracting = $true
+    $script:volumeDragTarget = @{
+        player_id = $script:currentPlayerId
+        source_id = $script:currentSpotifyPlayer.active_source
+    }
+})
 $volumeSlider.Add_PreviewMouseLeftButtonUp({
     if ($script:volumeInteracting) {
         $script:volumeInteracting = $false
-        Set-PlayerVolume
+        $target = $script:volumeDragTarget
+        $script:volumeDragTarget = $null
+        if ($null -ne $target -and $target.player_id -eq $script:currentPlayerId -and
+            $target.source_id -eq $script:currentSpotifyPlayer.active_source) {
+            Set-PlayerVolume
+        }
     }
 })
 $volumeSlider.Add_PreviewKeyUp({ Set-PlayerVolume })

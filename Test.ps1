@@ -254,4 +254,105 @@ $selected = Select-CurrentQueue @(
 )
 Assert-True ($selected.queue_id -eq 'preferred') 'The preferred fallback queue was not selected.'
 
-Write-Output "PASS: $($scriptFiles.Count) PowerShell files parsed; build, publication, and queue-selection checks passed."
+foreach ($name in @('Get-SpotifySource', 'Get-LiveSpotifyPlayer', 'Get-PlaybackChoices',
+        'Get-TitleText', 'Get-ArtistText', 'Get-ArtworkUrl', 'Invoke-Transport', 'Set-PlayerVolume')) {
+    $definition = $sourceAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $true)
+    Assert-True ($null -ne $definition) "Missing function: $name"
+    Invoke-Expression $definition.Extent.Text
+}
+
+$spotifyId = 'spotify_connect://audio_source/group'
+$capabilities = [pscustomobject]@{
+    id = $spotifyId; can_play_pause = $true; can_next_previous = $true
+    can_shuffle = $false; can_repeat = $false; shuffle_enabled = $false; repeat_mode = 'off'
+}
+$owner = [pscustomobject]@{
+    player_id = 'group'; display_name = 'Preferred'; type = 'group'; available = $true; state = 'playing'
+    active_source = $spotifyId; source_list = @($capabilities); supported_features = @('volume_set')
+    current_media = [pscustomobject]@{
+        uri = 'spotify://track/test'; title = 'Live track'; artist = 'Live artist'
+        image_url = 'https://example.com/cover.jpg'
+    }
+}
+$member = [pscustomobject]@{
+    player_id = 'member'; display_name = 'Group speaker'; available = $true; state = 'playing'
+    active_source = $spotifyId; source_list = @()
+}
+$oldQueues = @(New-TestQueue 'group' 'Preferred' 'idle'; New-TestQueue 'member' 'Group speaker' 'idle')
+$choice = @(Get-PlaybackChoices $oldQueues @($member, $owner))
+Assert-True ($choice.Count -eq 1 -and $choice[0].queue_id -eq 'group') 'A group member or idle queue displaced the Spotify owner.'
+Assert-True (
+    (Get-TitleText $choice[0].current_item) -eq 'Live track' -and
+    (Get-ArtistText $choice[0].current_item) -eq 'Live artist' -and
+    (Get-ArtworkUrl $choice[0].current_item) -eq 'https://example.com/cover.jpg'
+) 'The display must use the active Spotify player metadata.'
+$script:currentQueueId = 'group'
+$owner.state = 'paused'
+$regular = New-TestQueue 'regular' 'Regular' 'playing'
+$choice = Select-CurrentQueue @(Get-PlaybackChoices ($oldQueues + $regular) @($member, $owner))
+Assert-True ($choice.queue_id -eq 'regular') 'An active MA queue must supersede paused Spotify playback.'
+$owner.state = 'playing'
+
+$script:writes = @()
+$script:mockPlayers = @($member, $owner)
+function Invoke-MusicAssistantCommand {
+    param($Command, $Arguments)
+    if ($Command -eq 'players/all') { return $script:mockPlayers }
+    $script:writes += [pscustomobject]@{ Command = $Command; Arguments = $Arguments }
+}
+function Update-MusicAssistant {}
+$source = [pscustomobject]@{ Text = '' }
+$volumeSlider = [pscustomobject]@{ IsEnabled = $true; Value = 37 }
+$volumeText = [pscustomobject]@{ Text = '' }
+$script:currentPlayerId = 'group'
+$script:currentSpotifyPlayer = $owner.PSObject.Copy()
+foreach ($command in @('Toggle', 'Previous', 'Next', 'Shuffle', 'Repeat')) { Invoke-Transport $command }
+Set-PlayerVolume
+Assert-True (
+    ($script:writes.Command -join ',') -eq 'players/cmd/play_pause,players/cmd/previous,players/cmd/next,players/cmd/group_volume'
+) 'Spotify must route supported controls through the player API and suppress unsupported controls.'
+foreach ($write in $script:writes) {
+    Assert-True ($write.Arguments.player_id -eq 'group' -and -not $write.Arguments.ContainsKey('queue_id')) 'A Spotify command targeted a member or queue instead of the playback owner.'
+}
+Assert-True ($script:writes[-1].Arguments.volume_level -eq 37) 'Group volume sent the wrong level.'
+$capabilities.can_shuffle = $true
+$capabilities.can_repeat = $true
+Invoke-Transport Shuffle
+Invoke-Transport Repeat
+Assert-True (
+    $script:writes[-2].Command -eq 'players/cmd/shuffle' -and
+    $script:writes[-2].Arguments.player_id -eq 'group' -and
+    $script:writes[-2].Arguments.source_id -eq $spotifyId -and $script:writes[-2].Arguments.shuffle_enabled -and
+    $script:writes[-1].Command -eq 'players/cmd/repeat' -and
+    $script:writes[-1].Arguments.player_id -eq 'group' -and
+    $script:writes[-1].Arguments.source_id -eq $spotifyId -and $script:writes[-1].Arguments.repeat_mode -eq 'all'
+) 'Supported Spotify shuffle and repeat must target the current source on the playback owner.'
+$owner.active_source = 'group'
+$previousWrites = $script:writes.Count
+Invoke-Transport Toggle
+Set-PlayerVolume
+Assert-True ($script:writes.Count -eq $previousWrites) 'Spotify commands must stop if the active source changes.'
+$member.active_source = 'group'
+$returned = @(Get-PlaybackChoices $oldQueues @($owner, $member))
+Assert-True ($returned.Count -eq 2 -and $null -eq $returned[0].spotify_player) 'Normal queue data must return when Spotify disconnects.'
+
+$script:currentSpotifyPlayer = $null
+$script:currentQueueId = 'regular'
+$script:currentPlayerId = 'regular'
+$script:shuffleEnabled = $false
+$script:repeatMode = 'off'
+$script:writes = @()
+foreach ($command in @('Toggle', 'Previous', 'Next', 'Shuffle', 'Repeat')) { Invoke-Transport $command }
+Set-PlayerVolume
+Assert-True (
+    ($script:writes.Command -join ',') -eq 'player_queues/play_pause,player_queues/previous,player_queues/next,player_queues/shuffle,player_queues/repeat,players/cmd/volume_set'
+) 'Normal MA queue and volume commands changed.'
+foreach ($write in $script:writes[0..4]) {
+    Assert-True ($write.Arguments.queue_id -eq 'regular') 'A normal playback command targeted the wrong queue.'
+}
+Assert-True ($script:writes[-1].Arguments.player_id -eq 'regular') 'Normal volume targeted the wrong player.'
+
+Write-Output "PASS: $($scriptFiles.Count) PowerShell files parsed; build, publication, playback selection, and command routing checks passed."
